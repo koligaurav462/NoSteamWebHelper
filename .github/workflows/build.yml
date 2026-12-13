@@ -1,9 +1,15 @@
 name: Build
 
 # Called by release.yml, which decides what the token may do: the steps that
-# need write access only run for a tag, where the caller grants it.
+# need write access only run when `inputs.release` is true, where the caller
+# grants it.
 on:
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+  workflow_dispatch:
 
 jobs:
   build:
@@ -14,15 +20,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Check tag matches version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Resolve release tag
+        id: release_tag
+        if: inputs.release
         shell: bash
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
             exit 1
           fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
       # The gnullvm target links through MSYS2's CLANG64 clang, which also
       # brings lld, the MinGW import libraries and llvm-objdump.
@@ -64,7 +72,7 @@ jobs:
           fi
 
       - name: Attest Build Provenance
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.release
         uses: actions/attest@v4
         with:
           subject-path: ${{ env.DLL }}
@@ -76,9 +84,10 @@ jobs:
           path: ${{ env.DLL }}
 
       - name: Create Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
           files: ${{ env.DLL }}
           generate_release_notes: true
         env:

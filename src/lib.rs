@@ -10,8 +10,9 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, FALSE, HANDLE, HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    LRESULT, POINT, TRUE, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FALSE, FILETIME, GetLastError, HANDLE,
+    HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, TRUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -35,9 +36,10 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateThread, ExitThread, GetCurrentProcessId, INFINITE, OpenProcess, OpenThread,
+    CreateEventW, CreateMutexW, CreateProcessW, CreateThread, ExitThread, GetCurrentProcess,
+    GetCurrentProcessId, GetProcessTimes, INFINITE, OpenProcess, OpenThread, PROCESS_INFORMATION,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResetEvent, ResumeThread, SetEvent, SuspendThread,
+    QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW, SetEvent, SuspendThread,
     THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, TerminateProcess, WaitForMultipleObjects,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -47,13 +49,14 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DispatchMessageW, EVENT_OBJECT_CREATE, GetClassNameW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowTextLengthW, HICON, ICONINFO, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_APP,
-    WM_CREATE, WM_DESTROY, WM_NULL, WM_RBUTTONDOWN, WM_USER, WNDCLASSW, WS_EX_LEFT,
-    WS_EX_LTRREADING, WS_OVERLAPPED,
+    DestroyMenu, DispatchMessageW, EVENT_OBJECT_CREATE, FindWindowExW, GetClassNameW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowThreadProcessId, HICON, ICONINFO,
+    IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_CHECKED, MF_STRING, MF_UNCHECKED,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetForegroundWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CREATE, WM_DESTROY, WM_NULL, WM_RBUTTONDOWN, WM_USER,
+    WNDCLASSW, WS_EX_LEFT, WS_EX_LTRREADING, WS_OVERLAPPED,
 };
 
 /// Encodes an ASCII literal as a NUL-terminated UTF-16 array at compile time.
@@ -66,12 +69,43 @@ macro_rules! wide {
 
 const STEAM_REGISTRY_KEY: &[u16] = wide!("SOFTWARE\\Valve\\Steam");
 const RUNNING_APP_ID_VALUE: &[u16] = wide!("RunningAppID");
+const STEAM_EXE: &[u16] = wide!("steam.exe");
 const STEAM_WEB_HELPER_EXE: &[u16] = wide!("steamwebhelper.exe");
 const VGUI_POPUP_WINDOW_CLASS: &[u16] = wide!("vguiPopupWindow");
 const SETTINGS_REGISTRY_KEY: &[u16] = wide!("SOFTWARE\\NoSteamWebHelper");
 const ENABLED_VALUE: &[u16] = wide!("Enabled");
 const TRAY_WINDOW_CLASS: &[u16] = wide!("NoSteamWebHelperTray");
 const TASKBAR_CREATED: &[u16] = wide!("TaskbarCreated");
+const INSTANCE_MUTEX_NAME: &[u16] = wide!("Local\\NoSteamWebHelperInstance");
+const STEAM_WINDOW_TITLE: &[u16] = wide!("Steam");
+const WEBHELPER_UNRESPONSIVE_TITLE: &[u16] = wide!("Steamwebhelper is not responding");
+const STEAM_STORE_FRONT_URI: &str = "steam://url/StoreFrontPage";
+
+const RELOAD_POLL_INTERVAL_MS: u32 = 250;
+const RELOAD_IDLE_POLL_INTERVAL_MS: u32 = 1000;
+/// Timeout for the `WM_NULL` liveness probe sent to Steam's main window.
+const WINDOW_PING_TIMEOUT_MS: u32 = 150;
+/// Wait until browser, GPU, utility services, and UI renderers are all alive.
+const MIN_READY_WEB_HELPERS: usize = 5;
+/// `FILETIME` ticks per millisecond (100 ns units).
+const TICKS_PER_MS: u64 = 10_000;
+/// Require at least 250 ms of cumulative CPU across `steamwebhelper.exe`
+/// descendants before treating an idle window as booted, avoiding premature
+/// reloads while `SharedJSContext` is still loading from disk.
+const MIN_BOOT_CPU_100NS: u64 = 250 * TICKS_PER_MS;
+/// Treat the helper tree as idle once aggregate CPU usage drops below 20 ms
+/// per 250 ms poll (8% of one logical core).
+const IDLE_CPU_DELTA_100NS: u64 = 20 * TICKS_PER_MS;
+/// Minimum responsive window time (6 × 250 ms = 1.5 s) before reloading.
+const MIN_READY_POLLS: u32 = 6;
+/// Consecutive idle polls (3 × 250 ms = 0.75 s) required to trigger reload
+/// ahead of the fallback ceiling.
+const REQUIRED_IDLE_POLLS: u32 = 3;
+/// Fallback ceiling (14 × 250 ms = 3.5 s) so background CEF activity cannot
+/// defer the reload indefinitely.
+const MAX_READY_POLLS: u32 = 14;
+/// Slow polling after 10 s (40 × 250 ms) while Steam remains hidden or minimized.
+const RELOAD_FAST_POLLS: u32 = 40;
 
 const MAX_WEB_HELPER_PROCESSES: usize = 64;
 
@@ -172,6 +206,39 @@ struct WebHelperEntry {
     descendant: bool,
 }
 
+#[derive(Clone, Copy)]
+struct WebHelperStats {
+    count: usize,
+    total_cpu_100ns: u64,
+}
+
+fn filetime_to_u64(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+/// Returns kernel + user CPU time in 100 ns ticks for `process`, or `0` if the
+/// query fails.
+fn process_cpu_100ns(process: HANDLE) -> u64 {
+    let mut creation: FILETIME = unsafe { zeroed() };
+    let mut exit: FILETIME = unsafe { zeroed() };
+    let mut kernel: FILETIME = unsafe { zeroed() };
+    let mut user: FILETIME = unsafe { zeroed() };
+    let queried = unsafe {
+        GetProcessTimes(
+            process,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    if queried == FALSE {
+        return 0;
+    }
+
+    filetime_to_u64(kernel).saturating_add(filetime_to_u64(user))
+}
+
 /// Returns the private working set of a process, the figure Task Manager shows
 /// as its memory: shared pages are left out, since terminating one process
 /// does not free them. `PROCESS_MEMORY_COUNTERS_EX2` needs Windows 10 1809;
@@ -188,10 +255,8 @@ fn private_working_set(process: HANDLE) -> usize {
     counters.PrivateWorkingSetSize
 }
 
-/// Checks that an opened process still runs steamwebhelper.exe. Its PID comes
-/// from a snapshot taken earlier: a helper exiting in between could hand the
-/// PID over to an unrelated process, which must not be killed in its place.
-fn is_steam_web_helper(process: HANDLE) -> bool {
+/// Checks that an opened process runs the expected executable image.
+fn is_process_image(process: HANDLE, expected_exe: &[u16]) -> bool {
     let mut path = [0u16; IMAGE_PATH_CAPACITY as usize];
     let mut length = IMAGE_PATH_CAPACITY;
     let queried = unsafe {
@@ -219,7 +284,7 @@ fn is_steam_web_helper(process: HANDLE) -> bool {
         CompareStringOrdinal(
             file_name.as_ptr(),
             file_name_length,
-            STEAM_WEB_HELPER_EXE.as_ptr(),
+            expected_exe.as_ptr(),
             -1,
             TRUE,
         )
@@ -227,21 +292,41 @@ fn is_steam_web_helper(process: HANDLE) -> bool {
     comparison == CSTR_EQUAL
 }
 
-/// Terminates the web helper process tree and returns the memory it held.
-fn kill_steam_web_helper_processes() -> usize {
+/// Checks that an opened process still runs `steamwebhelper.exe`. Its PID comes
+/// from a snapshot taken earlier: a helper exiting in between could hand the
+/// PID over to an unrelated process, which must not be killed in its place.
+fn is_steam_web_helper(process: HANDLE) -> bool {
+    is_process_image(process, STEAM_WEB_HELPER_EXE)
+}
+
+/// Ensures only one process (the primary `steam.exe`) initializes NSWH and
+/// registers a tray icon, blocking `GameOverlayUI.exe` and transient URI
+/// helper instances.
+fn acquire_instance_mutex() -> bool {
+    let mutex = unsafe { CreateMutexW(null(), FALSE, INSTANCE_MUTEX_NAME.as_ptr()) };
+    if mutex.is_null() {
+        return false;
+    }
+
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(mutex) };
+        return false;
+    }
+
+    // Kept open for the lifetime of the primary steam.exe; released by the OS on exit.
+    true
+}
+
+/// Snapshots `steamwebhelper.exe` processes and marks every transitive
+/// descendant of the current `steam.exe` process.
+fn collect_steam_web_helper_entries(entries: &mut [WebHelperEntry]) -> usize {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return 0;
     }
     let snapshot = OwnedHandle(snapshot);
 
-    let mut entries = [WebHelperEntry {
-        process_id: 0,
-        parent_process_id: 0,
-        descendant: false,
-    }; MAX_WEB_HELPER_PROCESSES];
     let mut entry_count = 0;
-
     let mut pe32: PROCESSENTRY32W = unsafe { zeroed() };
     pe32.dwSize = struct_size::<PROCESSENTRY32W>();
 
@@ -300,6 +385,46 @@ fn kill_steam_web_helper_processes() -> usize {
         }
     }
 
+    entry_count
+}
+
+fn web_helper_stats() -> WebHelperStats {
+    let mut entries = [WebHelperEntry {
+        process_id: 0,
+        parent_process_id: 0,
+        descendant: false,
+    }; MAX_WEB_HELPER_PROCESSES];
+    let entry_count = collect_steam_web_helper_entries(&mut entries);
+    let entries = entries.get(..entry_count).unwrap_or_default();
+
+    let mut count: usize = 0;
+    let mut total_cpu_100ns: u64 = 0;
+    for entry in entries.iter().filter(|entry| entry.descendant) {
+        count += 1;
+        let pid = entry.process_id;
+        let process =
+            OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) });
+        if let Some(process) = process.filter(|process| is_steam_web_helper(process.0)) {
+            total_cpu_100ns = total_cpu_100ns.saturating_add(process_cpu_100ns(process.0));
+        }
+    }
+
+    WebHelperStats {
+        count,
+        total_cpu_100ns,
+    }
+}
+
+/// Terminates the web helper process tree and returns the memory it held.
+fn kill_steam_web_helper_processes() -> usize {
+    let mut entries = [WebHelperEntry {
+        process_id: 0,
+        parent_process_id: 0,
+        descendant: false,
+    }; MAX_WEB_HELPER_PROCESSES];
+    let entry_count = collect_steam_web_helper_entries(&mut entries);
+    let entries = entries.get(..entry_count).unwrap_or_default();
+
     let mut freed_bytes: usize = 0;
     for entry in entries.iter().filter(|entry| entry.descendant) {
         // The query right serves both the image check and the tooltip: a
@@ -324,16 +449,145 @@ fn kill_steam_web_helper_processes() -> usize {
     freed_bytes
 }
 
+/// Returns `true` if `hwnd` processes a `WM_NULL` ping within
+/// `WINDOW_PING_TIMEOUT_MS`, confirming its UI thread is actively pumping
+/// messages rather than blocked inside CEF initialization.
+fn is_window_responsive(hwnd: HWND) -> bool {
+    let mut result: usize = 0;
+    let responded = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            WINDOW_PING_TIMEOUT_MS,
+            &raw mut result,
+        )
+    };
+    responded != 0
+}
+
+/// Checks whether Steam's main window is visible, not minimized (`IsIconic`),
+/// owned by `steam.exe` or `steamwebhelper.exe`, and responsive to window
+/// messages.
+fn is_steam_main_window_ready() -> bool {
+    let current_process_id = unsafe { GetCurrentProcessId() };
+    let mut hwnd: HWND = null_mut();
+    loop {
+        hwnd = unsafe { FindWindowExW(null_mut(), hwnd, null(), STEAM_WINDOW_TITLE.as_ptr()) };
+        if hwnd.is_null() {
+            return false;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == FALSE || unsafe { IsIconic(hwnd) } != FALSE {
+            continue;
+        }
+
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        if pid == 0 {
+            continue;
+        }
+        if pid == current_process_id {
+            if is_window_responsive(hwnd) {
+                return true;
+            }
+            continue;
+        }
+
+        let process =
+            OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) });
+        if process.is_some_and(|process| is_steam_web_helper(process.0))
+            && is_window_responsive(hwnd)
+        {
+            return true;
+        }
+    }
+}
+
+/// Returns `true` while Steam's unresponsive webhelper modal is visible, so we
+/// do not send IPC navigation into a stalled webhelper.
+fn is_webhelper_error_dialog_open() -> bool {
+    let hwnd = unsafe {
+        FindWindowExW(
+            null_mut(),
+            null_mut(),
+            null(),
+            WEBHELPER_UNRESPONSIVE_TITLE.as_ptr(),
+        )
+    };
+    !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != FALSE
+}
+
+/// Navigates the restarted webview directly to the Store front page using
+/// the same `"<steam.exe>" -- "<uri>"` convention as Windows' protocol handler.
+fn reload_steam_feed() {
+    let mut exe_path = [0u16; IMAGE_PATH_CAPACITY as usize];
+    let mut length = IMAGE_PATH_CAPACITY;
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            GetCurrentProcess(),
+            PROCESS_NAME_WIN32,
+            exe_path.as_mut_ptr(),
+            &raw mut length,
+        )
+    };
+    if queried == FALSE {
+        return;
+    }
+
+    let mut command_line = [0u16; IMAGE_PATH_CAPACITY as usize + 128];
+    let mut writer = WideWriter {
+        buffer: &mut command_line,
+        length: 0,
+    };
+    writer.push(u16::from(b'"'));
+    writer.push_slice(exe_path.get(..length as usize).unwrap_or_default());
+    writer.push_str("\" -- \"");
+    writer.push_str(STEAM_STORE_FRONT_URI);
+    writer.push(u16::from(b'"'));
+
+    let mut startup_info: STARTUPINFOW = unsafe { zeroed() };
+    startup_info.cb = struct_size::<STARTUPINFOW>();
+    let mut process_info: PROCESS_INFORMATION = unsafe { zeroed() };
+
+    let created = unsafe {
+        CreateProcessW(
+            exe_path.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            FALSE,
+            0,
+            null(),
+            null(),
+            &raw const startup_info,
+            &raw mut process_info,
+        )
+    };
+    if created != FALSE {
+        drop(OwnedHandle::new(process_info.hThread));
+        drop(OwnedHandle::new(process_info.hProcess));
+    }
+}
+
 /// What the monitor thread has done to Steam, mirrored into the tray tooltip.
 struct Suppression {
     thread: HANDLE,
     suspended: bool,
     saved_bytes: usize,
+    pending_reload: bool,
+    reload_polls: u32,
+    ready_polls: u32,
+    idle_polls: u32,
+    last_helper_count: usize,
+    last_total_cpu_100ns: u64,
 }
 
 impl Suppression {
     fn apply(&mut self, suppress: bool) {
         if suppress {
+            self.clear_pending_reload();
             if !self.suspended && unsafe { SuspendThread(self.thread) } != u32::MAX {
                 self.suspended = true;
             }
@@ -346,12 +600,92 @@ impl Suppression {
         } else {
             if self.suspended && unsafe { ResumeThread(self.thread) } != u32::MAX {
                 self.suspended = false;
+                self.pending_reload = true;
+                self.reload_polls = 0;
+                self.ready_polls = 0;
+                self.idle_polls = 0;
+                self.last_helper_count = 0;
+                self.last_total_cpu_100ns = 0;
             }
 
             self.saved_bytes = 0;
         }
 
         publish_tray_state(suppress, self.saved_bytes);
+    }
+
+    fn clear_pending_reload(&mut self) {
+        self.pending_reload = false;
+        self.reload_polls = 0;
+        self.ready_polls = 0;
+        self.idle_polls = 0;
+        self.last_helper_count = 0;
+        self.last_total_cpu_100ns = 0;
+    }
+
+    const fn wait_timeout_ms(&self) -> u32 {
+        if self.pending_reload {
+            if self.ready_polls > 0 || self.reload_polls < RELOAD_FAST_POLLS {
+                RELOAD_POLL_INTERVAL_MS
+            } else {
+                RELOAD_IDLE_POLL_INTERVAL_MS
+            }
+        } else {
+            INFINITE
+        }
+    }
+
+    fn poll_reload(&mut self) {
+        if !self.pending_reload {
+            return;
+        }
+
+        self.reload_polls = self.reload_polls.saturating_add(1);
+        let stats = web_helper_stats();
+        if stats.count < MIN_READY_WEB_HELPERS
+            || is_webhelper_error_dialog_open()
+            || !is_steam_main_window_ready()
+        {
+            self.ready_polls = 0;
+            self.idle_polls = 0;
+            self.last_helper_count = stats.count;
+            self.last_total_cpu_100ns = stats.total_cpu_100ns;
+            return;
+        }
+
+        if stats.count > self.last_helper_count {
+            // CEF is still spawning renderer/utility processes; restart the
+            // readiness window until the process tree stops growing.
+            self.ready_polls = 0;
+            self.idle_polls = 0;
+            self.last_helper_count = stats.count;
+            self.last_total_cpu_100ns = stats.total_cpu_100ns;
+            return;
+        }
+
+        self.ready_polls = self.ready_polls.saturating_add(1);
+        if stats.count == self.last_helper_count && stats.total_cpu_100ns >= MIN_BOOT_CPU_100NS {
+            let cpu_delta = stats
+                .total_cpu_100ns
+                .saturating_sub(self.last_total_cpu_100ns);
+            if cpu_delta <= IDLE_CPU_DELTA_100NS {
+                self.idle_polls = self.idle_polls.saturating_add(1);
+            } else {
+                self.idle_polls = 0;
+            }
+        } else {
+            self.idle_polls = 0;
+        }
+
+        self.last_helper_count = stats.count;
+        self.last_total_cpu_100ns = stats.total_cpu_100ns;
+
+        let settled_idle =
+            self.ready_polls >= MIN_READY_POLLS && self.idle_polls >= REQUIRED_IDLE_POLLS;
+        if settled_idle || self.ready_polls >= MAX_READY_POLLS {
+            reload_steam_feed();
+            self.clear_pending_reload();
+        }
     }
 }
 
@@ -475,6 +809,12 @@ unsafe extern "system" fn registry_monitor_thread_proc(parameter: *mut c_void) -
         thread: thread.0,
         suspended: false,
         saved_bytes: 0,
+        pending_reload: false,
+        reload_polls: 0,
+        ready_polls: 0,
+        idle_polls: 0,
+        last_helper_count: 0,
+        last_total_cpu_100ns: 0,
     };
     let mut notify_armed = false;
 
@@ -498,13 +838,21 @@ unsafe extern "system" fn registry_monitor_thread_proc(parameter: *mut c_void) -
         let suppress = ENABLED.load(Ordering::Acquire) && is_app_running(key.0);
         suppression.apply(suppress);
 
-        let wait =
-            unsafe { WaitForMultipleObjects(wait_count, wait_handles.as_ptr(), FALSE, INFINITE) };
+        let wait = unsafe {
+            WaitForMultipleObjects(
+                wait_count,
+                wait_handles.as_ptr(),
+                FALSE,
+                suppression.wait_timeout_ms(),
+            )
+        };
         if wait == WAIT_OBJECT_0 {
             // `event` is manual-reset: without ResetEvent the next wait returns
             // instantly and the loop spins.
             unsafe { ResetEvent(event.0) };
             notify_armed = false;
+        } else if wait == WAIT_TIMEOUT {
+            suppression.poll_reload();
         } else if wait != WAIT_OBJECT_0 + 2 {
             break;
         }
@@ -598,6 +946,12 @@ impl WideWriter<'_> {
         {
             *slot = unit;
             self.length += 1;
+        }
+    }
+
+    fn push_slice(&mut self, units: &[u16]) {
+        for &unit in units {
+            self.push(unit);
         }
     }
 
@@ -1006,6 +1360,11 @@ unsafe extern "system" fn main_thread_proc(parameter: *mut c_void) -> u32 {
 extern "system" fn dll_main(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
         unsafe { DisableThreadLibraryCalls(module) };
+
+        if !is_process_image(unsafe { GetCurrentProcess() }, STEAM_EXE) || !acquire_instance_mutex()
+        {
+            return TRUE;
+        }
 
         // Pinned, so that a FreeLibrary can never unmap the code that the
         // threads, the hook and the window procedure keep running; nothing

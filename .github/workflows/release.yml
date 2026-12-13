@@ -7,20 +7,29 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish GitHub Release (uses Cargo.toml version if run from a branch)'
+        type: boolean
+        default: false
 
-# Both run the same single build job: a pull request gets a read-only token,
-# and only a tag gets what attestation and publishing need.
+# Both run the same single build job: a pull request or build-only dispatch gets
+# a read-only token, and only a tag push or release dispatch gets what
+# attestation and publishing need.
 jobs:
   check:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.release)
     permissions:
       contents: read
     uses: ./.github/workflows/build.yml
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.release)
     permissions:
       contents: write
       id-token: write
       attestations: write
     uses: ./.github/workflows/build.yml
+    with:
+      release: true
